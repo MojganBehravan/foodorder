@@ -1,5 +1,7 @@
 # Food Ordering System with Chatbot Integration
 
+> **📁 Archived course project.** This app was built for a university software engineering course and is no longer running: the Firebase project behind it has been shut down and the Dialogflow agent no longer exists. The code is kept here for reference. To run it yourself, create your own Firebase project and follow the setup and security steps below.
+
 This project is a chatbot-powered food ordering web application built using Firebase, Dialogflow, and Node.js. The system allows users to browse a menu, place food orders through natural language, and administrators to manage items through an admin panel.
 
 ---
