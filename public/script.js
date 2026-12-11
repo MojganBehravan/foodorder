@@ -32,8 +32,6 @@ document.addEventListener("DOMContentLoaded", () => {
     // Fetch menu items when page loads
     fetchMenu();
 
-    // Add event listener to df-messenger chatbot
-    setupChatbotListener();
 });
 
 // Listen for Authentication State Changes
@@ -86,6 +84,16 @@ function showLoggedOutState() {
     if (logoutBtn) logoutBtn.style.display = "none";
 }
 
+// Only allow http(s) image links (blocks javascript:, data: etc.)
+function safeImageUrl(value) {
+    try {
+        const url = new URL(String(value), window.location.href);
+        return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+    } catch {
+        return null;
+    }
+}
+
 // Fetch Menu Items from Firestore
 async function fetchMenu() {
     if (!menuGrid) return;
@@ -95,17 +103,33 @@ async function fetchMenu() {
         const querySnapshot = await getDocs(collection(db, "foods"));
         menuGrid.innerHTML = ""; // Clear existing items
 
+        // Build the cards with textContent so menu data can never run as HTML/JS
         querySnapshot.forEach((doc) => {
             const food = doc.data();
-            menuGrid.innerHTML += `
-                <div class="menu-card">
-                    <img src="${food.image}" alt="${food.name}">
-                    <h3>${food.name}</h3>
-                    <p class="price">$${food.price}</p>
-                </div>`;
+            const card = document.createElement("div");
+            card.className = "menu-card";
+
+            const src = safeImageUrl(food.image);
+            if (src) {
+                const img = document.createElement("img");
+                img.src = src;
+                img.alt = food.name == null ? "" : String(food.name);
+                card.appendChild(img);
+            }
+
+            const title = document.createElement("h3");
+            title.textContent = food.name == null ? "" : String(food.name);
+            card.appendChild(title);
+
+            const price = document.createElement("p");
+            price.className = "price";
+            price.textContent = `$${food.price}`;
+            card.appendChild(price);
+
+            menuGrid.appendChild(card);
         });
 
-        if (!menuGrid.innerHTML) {
+        if (!menuGrid.hasChildNodes()) {
             menuGrid.innerHTML = "<p>No menu items available.</p>";
         }
     } catch (error) {
