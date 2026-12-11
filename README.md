@@ -125,3 +125,23 @@ https://us-central1-YOUR_PROJECT_ID.cloudfunctions.net/dialogflowWebhook
 
 This project was created as part of a university software engineering course and is intended for educational use.
 
+
+---
+
+## 🔒 Security setup (required)
+
+1. **Rotate the old Firebase API key.** An earlier commit contained `public/firebaseConfig.js`.
+   In Google Cloud Console → APIs & Services → Credentials, regenerate the key and
+   restrict it to HTTP referrers (`food-ordering-81175.web.app/*`, `food-ordering-81175.firebaseapp.com/*`, `localhost`)
+   and to the Firebase APIs only. Put the new key in your local `public/firebaseConfig.js` (still git-ignored).
+2. **Deploy the Firestore rules** – they are what actually stops strangers from reading orders or editing the menu:
+   ```bash
+   firebase deploy --only firestore:rules
+   ```
+3. **Make yourself an admin:** in the Firestore console create a document `admins/<your Firebase Auth UID>` (any content).
+4. **Protect the webhook with a secret:**
+   ```bash
+   firebase functions:secrets:set WEBHOOK_SECRET   # paste a long random value
+   firebase deploy --only functions
+   ```
+   Then in Dialogflow → Fulfillment → Webhook → Headers add `X-Webhook-Secret` with the same value.

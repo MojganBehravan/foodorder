@@ -1,213 +1,233 @@
-import functions from "firebase-functions";
+import { onRequest } from "firebase-functions/v2/https";
+import { defineSecret } from "firebase-functions/params";
 import admin from "firebase-admin";
+import crypto from "node:crypto";
 
 admin.initializeApp();
 const db = admin.firestore();
 
-// Specify the region for your Cloud Function
-export const dialogflowWebhook = functions.https.onRequest(async (req, res) => {
-    const intentName = req.body.queryResult.intent.displayName;
-    const parameters = req.body.queryResult.parameters;
-    const session = req.body.session;
+// Shared secret that Dialogflow sends in the "X-Webhook-Secret" header.
+// Set it once with:   firebase functions:secrets:set WEBHOOK_SECRET
+// Then add the same value as a header in Dialogflow:
+//   Fulfillment -> Webhook -> Headers -> key "X-Webhook-Secret"
+const WEBHOOK_SECRET = defineSecret("WEBHOOK_SECRET");
 
-    if (intentName === "Place Order") {
-        try {
-            // Fetch menu items from Firestore
-            const menuSnapshot = await db.collection("foods").get();
-            let menuItems = "";
+const MAX_QUANTITY = 20;
+const MAX_TEXT = 200;
+const TRACKING_RE = /TRK-[A-F0-9]{16}/i;
 
-            menuSnapshot.forEach((doc) => {
-                const food = doc.data();
-                menuItems += `${food.name} - $${food.price}\n`;
-            });
-
-
-            // Respond with the menu
-            res.json({
-                fulfillmentText: `Here's our menu:\n${menuItems}\nWhat would you like to order? For example: " I want 2 kebab" ".`,
-                outputContexts: [
-                    {
-                    name: `${session}/contexts/ongoing-order`,
-                    lifespanCount: 5
-                },
-                {
-                    name: `${session}/contexts/awaiting-address`,
-                    lifespanCount: 5,
-
-                }
-            ]
-        });
-        } catch (error) {
-            console.error("Error fetching menu:", error);
-            res.status(500).json({
-                fulfillmentText: "Sorry, I couldn't retrieve the menu at the moment. Please try again later."
-            });
-        }
-    }
-    else if (intentName === "Select Food") {
-        const foodItem = parameters["food-item"];
-        const quantity = parameters["quantity"];
-        if (!quantity) {
-        return res.json({
-            fulfillmentText: "Please tell me what you'd like to order and how many. For example: 'I want 2 kebab'."
-            });
-        }
-
-
-        res.json({
-            fulfillmentText: `You want ${quantity} ${foodItem}(s). Please provide your delivery address.`,
-            outputContexts: [
-                {
-                    name: `${session}/contexts/awaiting-address`,
-                    lifespanCount: 5,
-                    parameters: {
-                    "food-item": foodItem,
-                    "quantity": quantity
-                }
-                }
-            ]
-        });
-    }
-    else if (intentName === "Provide Address") {
-    const deliveryAddress = parameters["address"] || "No address provided";
-// Fetch the existing order details from the previous context (e.g., awaiting-address)
-    const previousContext = req.body.queryResult.outputContexts.find(
-        (context) => context.name.endsWith("/awaiting-address")
-    )?.parameters;
-    const foodItem = previousContext?.["food-item"] || "Unknown item";
-    const quantity = previousContext?.["quantity"] || 1;
-
-    res.json({
-        fulfillmentText: `You've entered: ${deliveryAddress}.\nShould I confirm this delivery address?`,
-        outputContexts: [
-            {
-                name: `${req.body.session}/contexts/awaiting-confirmation`,
-                lifespanCount: 5,
-                parameters: {
-                   "address": deliveryAddress,
-                    "food-item": foodItem, // Preserve food item
-                    "quantity": quantity  // Preserve quantity
-
-                }
-            }
-        ]
-    });
+// Constant-time comparison so the secret can't be guessed byte by byte.
+function secretMatches(provided, expected) {
+    if (typeof provided !== "string" || !expected) return false;
+    const a = crypto.createHash("sha256").update(provided).digest();
+    const b = crypto.createHash("sha256").update(expected).digest();
+    return crypto.timingSafeEqual(a, b);
 }
-    else if (intentName === "Confirm Order") {
-    const confirmation = parameters["ConfrmationAnswer"]; // could be "yes" or "no"
-    const contextParameters = req.body.queryResult.outputContexts.find(
-        (context) => context.name.endsWith("/awaiting-confirmation")
-    )?.parameters;
 
-        if (confirmation === "no") {
-            return res.json({
-                fulfillmentText: "Okay, let's update your order. What would you like to change?",
-                outputContexts: [
-                    {
-                        name: `${session}/contexts/ongoing-order`,
-                        lifespanCount: 5
-                     }
-            ]
-        });
+// Turn any user-supplied value into a short, plain, single-line string.
+function cleanText(value, fallback) {
+    if (Array.isArray(value)) value = value.join(" ");
+    if (value && typeof value === "object") {
+        // Dialogflow sys.address / sys.location can come back as objects
+        value = Object.values(value).filter((v) => typeof v === "string" && v).join(", ");
+    }
+    if (typeof value !== "string" && typeof value !== "number") return fallback;
+    const text = String(value)
+        .replace(/[\u0000-\u001F\u007F<>]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, MAX_TEXT);
+    return text || fallback;
+}
+
+function cleanQuantity(value) {
+    const n = Math.floor(Number(value));
+    if (!Number.isFinite(n) || n < 1 || n > MAX_QUANTITY) return null;
+    return n;
+}
+
+function findContext(queryResult, suffix) {
+    const contexts = Array.isArray(queryResult.outputContexts) ? queryResult.outputContexts : [];
+    return contexts.find((c) => typeof c?.name === "string" && c.name.endsWith(suffix))?.parameters;
+}
+
+// Unguessable tracking number: 64 random bits.
+function newTrackingNumber() {
+    return `TRK-${crypto.randomBytes(8).toString("hex").toUpperCase()}`;
+}
+
+export const dialogflowWebhook = onRequest(
+    { secrets: [WEBHOOK_SECRET], cors: false },
+    async (req, res) => {
+        if (req.method !== "POST") {
+            return res.status(405).send("Method Not Allowed");
         }
-            const foodItem = contextParameters?.["food-item"] || "Unknown item";
-            const quantity = contextParameters?.["quantity"] || 1;
-            const deliveryAddress = contextParameters?.["address"] || "No address provided";
-            const trackingNumber = `TRK-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+        if (!secretMatches(req.get("X-Webhook-Secret"), WEBHOOK_SECRET.value())) {
+            return res.status(401).send("Unauthorized");
+        }
 
+        const queryResult = req.body?.queryResult;
+        const session = req.body?.session;
+        if (!queryResult || typeof session !== "string" || !session.startsWith("projects/")) {
+            return res.status(400).send("Bad Request");
+        }
+
+        const intentName = queryResult.intent?.displayName;
+        const parameters = queryResult.parameters || {};
+
+        if (intentName === "Place Order") {
             try {
-                // Add the order to Firestore
-                await db.collection("orders").add({
-                    item: foodItem,
-                    quantity: quantity,
-                    address: deliveryAddress,
-                //    userId: userId,
-                    trackingNumber: trackingNumber, // Add the tracking number
-                    status: "Pending",
-                    timestamp: admin.firestore.FieldValue.serverTimestamp()
+                const menuSnapshot = await db.collection("foods").get();
+                let menuItems = "";
+                menuSnapshot.forEach((doc) => {
+                    const food = doc.data();
+                    menuItems += `${cleanText(food.name, "")} - $${food.price}\n`;
                 });
 
                 return res.json({
-                    fulfillmentText: `Got it! Your order for ${quantity} ${foodItem}(s) will be delivered to ${deliveryAddress}.Your tracking number is ${trackingNumber}. Thank you!`
+                    fulfillmentText: `Here's our menu:\n${menuItems}\nWhat would you like to order? For example: "I want 2 kebab".`,
+                    outputContexts: [
+                        { name: `${session}/contexts/ongoing-order`, lifespanCount: 5 },
+                        { name: `${session}/contexts/awaiting-address`, lifespanCount: 5 },
+                    ],
                 });
+            } catch (error) {
+                console.error("Error fetching menu:", error);
+                return res.status(500).json({
+                    fulfillmentText: "Sorry, I couldn't retrieve the menu at the moment. Please try again later.",
+                });
+            }
+        }
 
-                } catch (error) {
+        if (intentName === "Select Food") {
+            const foodItem = cleanText(parameters["food-item"], null);
+            const quantity = cleanQuantity(parameters["quantity"]);
+            if (!foodItem || !quantity) {
+                return res.json({
+                    fulfillmentText: `Please tell me what you'd like to order and how many (1-${MAX_QUANTITY}). For example: 'I want 2 kebab'.`,
+                });
+            }
+            return res.json({
+                fulfillmentText: `You want ${quantity} ${foodItem}(s). Please provide your delivery address.`,
+                outputContexts: [
+                    {
+                        name: `${session}/contexts/awaiting-address`,
+                        lifespanCount: 5,
+                        parameters: { "food-item": foodItem, "quantity": quantity },
+                    },
+                ],
+            });
+        }
+
+        if (intentName === "Provide Address") {
+            const deliveryAddress = cleanText(parameters["address"], null);
+            if (!deliveryAddress) {
+                return res.json({ fulfillmentText: "Please provide your delivery address." });
+            }
+            const previous = findContext(queryResult, "/awaiting-address") || {};
+            const foodItem = cleanText(previous["food-item"], "Unknown item");
+            const quantity = cleanQuantity(previous["quantity"]) || 1;
+
+            return res.json({
+                fulfillmentText: `You've entered: ${deliveryAddress}.\nShould I confirm this delivery address?`,
+                outputContexts: [
+                    {
+                        name: `${session}/contexts/awaiting-confirmation`,
+                        lifespanCount: 5,
+                        parameters: { "address": deliveryAddress, "food-item": foodItem, "quantity": quantity },
+                    },
+                ],
+            });
+        }
+
+        if (intentName === "Confirm Order") {
+            const confirmation = parameters["ConfrmationAnswer"]; // "yes" or "no"
+            if (confirmation === "no") {
+                return res.json({
+                    fulfillmentText: "Okay, let's update your order. What would you like to change?",
+                    outputContexts: [{ name: `${session}/contexts/ongoing-order`, lifespanCount: 5 }],
+                });
+            }
+
+            const ctx = findContext(queryResult, "/awaiting-confirmation") || {};
+            const foodItem = cleanText(ctx["food-item"], null);
+            const quantity = cleanQuantity(ctx["quantity"]);
+            const deliveryAddress = cleanText(ctx["address"], null);
+
+            if (!foodItem || !quantity || !deliveryAddress) {
+                return res.json({
+                    fulfillmentText: "Some order details are missing. Let's start again - what would you like to order?",
+                    outputContexts: [{ name: `${session}/contexts/ongoing-order`, lifespanCount: 5 }],
+                });
+            }
+
+            const trackingNumber = newTrackingNumber();
+            try {
+                await db.collection("orders").add({
+                    item: foodItem,
+                    quantity,
+                    address: deliveryAddress,
+                    trackingNumber,
+                    status: "Pending",
+                    timestamp: admin.firestore.FieldValue.serverTimestamp(),
+                });
+                return res.json({
+                    fulfillmentText: `Got it! Your order for ${quantity} ${foodItem}(s) will be delivered to ${deliveryAddress}. Your tracking number is ${trackingNumber}. Thank you!`,
+                });
+            } catch (error) {
                 console.error("Error placing order:", error);
                 return res.status(500).json({
-                    fulfillmentText: "Sorry, I couldn't place your order right now. Please try again later."
+                    fulfillmentText: "Sorry, I couldn't place your order right now. Please try again later.",
                 });
-                }
-        }
-
-
-    else if (intentName === "Track Order") {
-    res.json({
-        fulfillmentText: "Sure! Please provide your order's tracking number.",
-        outputContexts: [
-            {
-                name: `${session}/contexts/awaiting-tracking-id`,
-                lifespanCount: 5
             }
-        ]
-    });
-}
+        }
 
-else if (intentName === "Confirm Track Order") {
-    const trackingNumber = parameters["trackingNumber"] || req.body.queryResult.queryText.match(/TRK-\d+-\d+/)?.[0];
-
-    if (!trackingNumber) {
-        res.json({
-            fulfillmentText: "I couldn't understand your tracking number. Please provide it again."
-        });
-        return;
-    }
-
-    try {
-        // Fetch the order from Firestore using the tracking number
-        const ordersSnapshot = await db.collection("orders")
-            .where("trackingNumber", "==", trackingNumber)
-            .get();
-
-        if (!ordersSnapshot.empty) {
-            const orderData = ordersSnapshot.docs[0].data();
-            res.json({
-                fulfillmentText: `Order Status: ${orderData.status}. Your order of ${orderData.quantity} ${orderData.item}(s) will be delivered to ${orderData.address}.`,
-                outputContexts: [
-                    {
-                        name: `${req.body.session}/contexts/awaiting-tracking-id`,
-                        lifespanCount: 0 // Clear the tracking context
-                    }
-                ]
-
-            });
-        } else {
-            res.json({
-                fulfillmentText: "Sorry, I couldn't find an order with that tracking number. Please try again.",
-                outputContexts: [
-                    {
-                        name: `${req.body.session}/contexts/awaiting-tracking-id`,
-                        lifespanCount: 5 // Keep waiting for a valid tracking ID
-                    }
-                ]
-
+        if (intentName === "Track Order") {
+            return res.json({
+                fulfillmentText: "Sure! Please provide your order's tracking number.",
+                outputContexts: [{ name: `${session}/contexts/awaiting-tracking-id`, lifespanCount: 5 }],
             });
         }
-    } catch (error) {
-        console.error("Error tracking order:", error);
-        res.status(500).json({
-            fulfillmentText: "There was an issue retrieving your order status. Please try again later."
-        });
-    }
-}
-    else {
-        res.json({
-            fulfillmentText: "I couldn't process your request. Please try again.",
-            outputContexts: [
-                {
-                    name: `${req.body.session}/contexts/awaiting-tracking-id`,
-                    lifespanCount: 0 // Ensure the context is cleared on error
+
+        if (intentName === "Confirm Track Order") {
+            const raw = cleanText(parameters["trackingNumber"], "") || cleanText(queryResult.queryText, "");
+            const trackingNumber = raw.match(TRACKING_RE)?.[0]?.toUpperCase();
+
+            if (!trackingNumber) {
+                return res.json({
+                    fulfillmentText: "I couldn't understand your tracking number. Please provide it again.",
+                });
+            }
+
+            try {
+                const ordersSnapshot = await db.collection("orders")
+                    .where("trackingNumber", "==", trackingNumber)
+                    .limit(1)
+                    .get();
+
+                if (!ordersSnapshot.empty) {
+                    const order = ordersSnapshot.docs[0].data();
+                    // The delivery address is deliberately not repeated here.
+                    return res.json({
+                        fulfillmentText: `Order Status: ${order.status}. Your order of ${order.quantity} ${order.item}(s) is on its way through our system.`,
+                        outputContexts: [{ name: `${session}/contexts/awaiting-tracking-id`, lifespanCount: 0 }],
+                    });
                 }
-            ]
+                return res.json({
+                    fulfillmentText: "Sorry, I couldn't find an order with that tracking number. Please try again.",
+                    outputContexts: [{ name: `${session}/contexts/awaiting-tracking-id`, lifespanCount: 5 }],
+                });
+            } catch (error) {
+                console.error("Error tracking order:", error);
+                return res.status(500).json({
+                    fulfillmentText: "There was an issue retrieving your order status. Please try again later.",
+                });
+            }
+        }
+
+        return res.json({
+            fulfillmentText: "I couldn't process your request. Please try again.",
+            outputContexts: [{ name: `${session}/contexts/awaiting-tracking-id`, lifespanCount: 0 }],
         });
     }
-});
+);

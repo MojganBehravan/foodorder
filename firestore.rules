@@ -1,0 +1,64 @@
+rules_version = '2';
+
+// Firestore security rules for Foodie's Delight.
+//
+// The Firebase web config (apiKey, projectId, ...) is shipped to every
+// browser, so anyone can talk to this database directly. These rules are
+// what actually protects the data - the admin checks in admin.js are only
+// for the UI.
+//
+// Deploy with:  firebase deploy --only firestore:rules
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // An admin is a signed-in user whose UID has a document in /admins.
+    // Admin documents are created by hand in the Firebase console.
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function validFood(data) {
+      return data.keys().hasOnly(['name', 'description', 'price', 'image'])
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+        && data.description is string && data.description.size() <= 500
+        && data.price is number && data.price >= 0 && data.price <= 10000
+        && data.image is string && data.image.size() <= 2048
+        && data.image.matches('https?://.*');
+    }
+
+    // Menu: anyone can read it, only admins can change it.
+    match /foods/{foodId} {
+      allow read: if true;
+      allow create, update: if isAdmin() && validFood(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // Orders: created only by the Cloud Function (Admin SDK bypasses rules).
+    // Customers' addresses live here, so only admins may read them.
+    match /orders/{orderId} {
+      allow read, delete: if isAdmin();
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status in
+             ['Pending', 'Preparing', 'Out for delivery', 'Delivered', 'Cancelled'];
+      allow create: if false;
+    }
+
+    // Admin list: a user may only check whether *they* are an admin.
+    // Nobody can add themselves as admin from the client.
+    match /admins/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // Everything else is closed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
